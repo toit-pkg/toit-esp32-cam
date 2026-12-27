@@ -2,6 +2,7 @@
 // Use of this source code is governed by a Zero-Clause BSD license that can be
 // found in the TESTS_LICENSE file.
 
+import dvp
 import expect show *
 import monitor
 import esp32-cam show *
@@ -15,20 +16,22 @@ class MockSensor implements Sensor:
   last-format/int := -1
   last-jpeg-quality/int := -1
   warmup/int := 2
+  on-configure/Lambda? := null
 
   name -> string: return "MOCK"
   i2c-address -> int: return 0x30
   init -> none: init-calls++
   configure --frame-size/FrameSize --format/int --jpeg-quality/int -> none:
     configure-calls++
+    if on-configure: on-configure.call
     last-frame-size = frame-size
     last-format = format
     last-jpeg-quality = jpeg-quality
-  pclk-invert -> bool: return false
-  vsync-invert -> bool: return false
-  href-invert -> bool: return false
-  byte-swap format/int -> bool: return false
-  byte-stride format/int -> int: return format == PIXEL-FORMAT-GRAYSCALE ? 2 : 1
+  invert-pclk -> bool: return false
+  invert-vsync -> bool: return false
+  invert-href -> bool: return false
+  packing format/int -> int:
+    return format == PIXEL-FORMAT-GRAYSCALE ? dvp.Port.PACKING-EVEN-BYTES : dvp.Port.PACKING-NONE
   warmup-frames -> int: return warmup
   set-jpeg-quality quality/int -> none:
     jpeg-quality-calls++
@@ -45,18 +48,22 @@ class MockSensor implements Sensor:
   power-down -> none: power-down-calls++
 
 class MockCapturePort implements CapturePort:
-  buffer-size/int ::= ?
-  buffer-count/int ::= ?
-  format/int ::= ?
-  grab-latest/bool ::= ?
+  buffer-size/int := ?
+  buffer-count/int := ?
+  format/int := ?
+  grab-latest/bool := ?
 
   started/bool := false
   closed/bool := false
   start-calls/int := 0
+  configure-calls/int := 0
+  configured/bool := true
   stop-calls/int := 0
   read-calls/int := 0
   dropped/int := 0
-  fail-on-start/bool := false
+  // The number of following calls that fail.
+  failing-starts/int := 0
+  failing-configures/int := 0
   block-reads/bool := false
   read-delay-ms/int := 0
   frame-seq/int := 0
@@ -65,9 +72,26 @@ class MockCapturePort implements CapturePort:
 
   start -> none:
     if closed: throw "CLOSED"
+    if not configured: throw "INVALID_STATE"
     start-calls++
-    if fail-on-start: throw "START_FAILED"
+    if failing-starts > 0:
+      failing-starts--
+      throw "START_FAILED"
     started = true
+
+  configure --buffer-size/int --buffer-count/int --format/int --grab-latest/bool -> none:
+    if closed: throw "CLOSED"
+    if started: throw "INVALID_STATE"
+    configure-calls++
+    configured = false
+    if failing-configures > 0:
+      failing-configures--
+      throw "MALLOC_FAILED"
+    this.buffer-size = buffer-size
+    this.buffer-count = buffer-count
+    this.format = format
+    this.grab-latest = grab-latest
+    configured = true
 
   stop -> none:
     if closed: throw "CLOSED"
@@ -86,7 +110,7 @@ class MockCapturePort implements CapturePort:
     bytes := #[0xff, 0xd8, seq & 0xff, 0xff, 0xd9]
     return block.call bytes (seq * 1000)
 
-  dropped-frames -> int:
+  dropped-frame-count -> int:
     if closed: throw "CLOSED"
     return dropped
 
@@ -103,6 +127,7 @@ main:
   test-take-picture-and-concurrent-start
   test-set-jpeg-quality-buffer-sizing
   test-reconfigure-and-rollback
+  test-start-while-reconfiguring
   test-close-powers-down
   print "camera-test passed."
 
@@ -132,6 +157,8 @@ test-camera-validation -> none:
     Camera --pins=TEST-PINS --buffer-count=0 --sensor=MockSensor
   expect-throw "INVALID_ARGUMENT":
     Camera --pins=TEST-PINS --buffer-count=4 --sensor=MockSensor
+  expect-throw "INVALID_ARGUMENT":
+    Camera --pins=TEST-PINS --buffer-count=1 --grab-latest --sensor=MockSensor
   expect-throw "INVALID_ARGUMENT":
     Camera --pins=TEST-PINS --buffer-size=8 --sensor=MockSensor
   expect-throw "INVALID_ARGUMENT":
@@ -172,7 +199,7 @@ test-capture-warmup-and-timeout -> none:
   try:
     port := ports.last as MockCapturePort
     port.dropped = 7
-    expect-equals 7 camera.dropped-frames
+    expect-equals 7 camera.dropped-frame-count
 
     // Capturing before start throws INVALID_STATE.
     expect-throw "INVALID_STATE":
@@ -273,15 +300,16 @@ test-set-jpeg-quality-buffer-sizing -> none:
     expect-equals 1 ports.size
     initial-size := (ports.first as MockCapturePort).buffer-size
 
-    // Lowering quality (higher number = smaller frames) updates sensor in-place without recreating port.
+    // Lowering quality (higher number = smaller frames) updates sensor in-place without reconfiguring the port.
     camera.set-jpeg-quality 20
-    expect-equals 1 ports.size
+    expect-equals 0 (ports.first as MockCapturePort).configure-calls
     expect-equals 1 sensor.jpeg-quality-calls
     expect-equals 20 camera.jpeg-quality
 
     // Raising quality into < 8 triggers reconfigure so the DMA buffer grows to (w*h)/3.
     camera.set-jpeg-quality 4
-    expect-equals 2 ports.size
+    expect-equals 1 ports.size
+    expect-equals 1 (ports.first as MockCapturePort).configure-calls
     expect-equals 4 camera.jpeg-quality
     expect (ports.last as MockCapturePort).buffer-size > initial-size
   finally:
@@ -290,7 +318,6 @@ test-set-jpeg-quality-buffer-sizing -> none:
 test-reconfigure-and-rollback -> none:
   sensor := MockSensor
   ports := []
-  fail-next-start := false
   camera := Camera
       --pins=TEST-PINS
       --frame-size=FRAMESIZE-QVGA
@@ -300,34 +327,102 @@ test-reconfigure-and-rollback -> none:
       --sensor=sensor
       --port-factory=:: | size count fmt latest |
         p := MockCapturePort size count fmt latest
-        if fail-next-start:
-          p.fail-on-start = true
-          fail-next-start = false
         ports.add p
         p
   try:
+    port := ports.first as MockCapturePort
+    expect port.grab-latest
     camera.start
     expect-equals FRAMESIZE-QVGA camera.frame-size
     expect-equals PIXEL-FORMAT-JPEG camera.format
 
-    // Successful reconfigure updates settings and restarts stream.
+    // Successful reconfigure updates settings and restarts the stream.
     camera.reconfigure --frame-size=FRAMESIZE-VGA --format=PIXEL-FORMAT-RGB565 --buffer-count=1
     expect-equals FRAMESIZE-VGA camera.frame-size
     expect-equals PIXEL-FORMAT-RGB565 camera.format
-    expect (ports.last as MockCapturePort).started
-    expect (ports.first as MockCapturePort).closed
+    expect port.started
+    expect-equals PIXEL-FORMAT-RGB565 port.format
+    expect-equals (640 * 480 * 2) port.buffer-size
+    // A single buffer can't hold an older and a newer frame.
+    expect-not port.grab-latest
 
-    // Failed start during reconfigure must roll back to the OLD (VGA RGB565) settings, not the new ones!
-    fail-next-start = true
+    check-unchanged := :
+      expect-equals FRAMESIZE-VGA camera.frame-size
+      expect-equals PIXEL-FORMAT-RGB565 camera.format
+      expect-equals FRAMESIZE-VGA sensor.last-frame-size
+      expect-equals PIXEL-FORMAT-RGB565 sensor.last-format
+      expect port.started
+      expect-equals (640 * 480 * 2) port.buffer-size
+      expect-equals 1 port.buffer-count
+      expect-not port.grab-latest
+
+    // A failed start must go back to the previous settings.
+    port.failing-starts = 1
     expect-throw "START_FAILED":
       camera.reconfigure --frame-size=FRAMESIZE-SVGA --format=PIXEL-FORMAT-JPEG --jpeg-quality=6 --buffer-count=3
+    check-unchanged.call
 
-    expect-equals FRAMESIZE-VGA camera.frame-size
-    expect-equals PIXEL-FORMAT-RGB565 camera.format
-    expect-equals FRAMESIZE-VGA sensor.last-frame-size
-    expect-equals PIXEL-FORMAT-RGB565 sensor.last-format
-    expect (ports.last as MockCapturePort).started
-    expect-equals (640 * 480 * 2) (ports.last as MockCapturePort).buffer-size
+    // The same if there isn't enough memory.
+    port.failing-configures = 1
+    expect-throw "MALLOC_FAILED":
+      camera.reconfigure --frame-size=FRAMESIZE-SVGA --buffer-count=3
+    check-unchanged.call
+
+    // The previous buffers can't be allocated either: the camera is stopped.
+    port.failing-configures = 2
+    expect-throw "MALLOC_FAILED":
+      camera.reconfigure --frame-size=FRAMESIZE-SVGA --buffer-count=3
+    expect-not port.started
+    expect-throw "INVALID_STATE": camera.start
+    expect-throw "INVALID_STATE": camera.capture: null
+    // A smaller frame size helps.
+    camera.reconfigure --frame-size=FRAMESIZE-QQVGA
+    camera.start
+    camera.capture: | frame/Frame | expect-equals 160 frame.width
+
+    // With several buffers, the latest frame is used again.
+    camera.reconfigure --buffer-count=2
+    expect port.grab-latest
+    camera.reconfigure --buffer-count=2 --no-grab-latest
+    expect-not port.grab-latest
+    camera.reconfigure --buffer-count=3
+    expect-not port.grab-latest
+
+    // The port was never closed.
+    expect-equals 1 ports.size
+    expect-not port.closed
+  finally:
+    camera.close
+
+test-start-while-reconfiguring -> none:
+  sensor := MockSensor
+  ports := []
+  camera := Camera
+      --pins=TEST-PINS
+      --sensor=sensor
+      --port-factory=:: | size count fmt latest |
+        p := MockCapturePort size count fmt latest
+        ports.add p
+        p
+  try:
+    // Another task must not start the port with half of the settings.
+    start-error := null
+    sensor.on-configure = ::
+      sensor.on-configure = null
+      done := monitor.Latch
+      task:: done.set (catch: camera.start)
+      start-error = done.get
+    camera.reconfigure --frame-size=FRAMESIZE-QVGA
+    expect-equals "INVALID_STATE" start-error
+    camera.start
+    camera.stop
+
+    // Closing while the sensor is configured.
+    sensor.on-configure = ::
+      sensor.on-configure = null
+      camera.close
+    expect-throw "CLOSED": camera.reconfigure --frame-size=FRAMESIZE-VGA
+    expect (ports.first as MockCapturePort).closed
   finally:
     camera.close
 

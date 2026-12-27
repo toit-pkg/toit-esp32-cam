@@ -171,7 +171,7 @@ serve-client socket/any camera/Camera -> none:
       elapsed := Time.monotonic-us - window-start
       if elapsed >= 5_000_000:
         fps := (frames * 1_000_000) / elapsed
-        print "MJPEG: ~$fps fps (dropped=$camera.dropped-frames)"
+        print "MJPEG: ~$fps fps (dropped=$camera.dropped-frame-count)"
         frames = 0
         window-start = Time.monotonic-us
   finally:

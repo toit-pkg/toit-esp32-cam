@@ -2,6 +2,7 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import dvp
 import io
 import monitor
 import serial
@@ -58,20 +59,20 @@ class Ov2640 implements Sensor:
   version -> int:
     return ver_
 
-  pclk-invert -> bool:
+  invert-pclk -> bool:
     return false
 
-  vsync-invert -> bool:
+  invert-vsync -> bool:
     return false
 
-  href-invert -> bool:
+  invert-href -> bool:
     return false
 
-  byte-swap format/int -> bool:
-    return false
-
-  byte-stride format/int -> int:
-    return format == PIXEL-FORMAT-GRAYSCALE ? 2 : 1
+  packing format/int -> int:
+    // For grayscale pictures the sensor sends YUYV. Only keep the brightness.
+    return format == PIXEL-FORMAT-GRAYSCALE
+        ? dvp.Port.PACKING-EVEN-BYTES
+        : dvp.Port.PACKING-NONE
 
   warmup-frames -> int:
     return 2

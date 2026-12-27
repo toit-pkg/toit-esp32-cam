@@ -2,6 +2,7 @@
 // Use of this source code is governed by a Zero-Clause BSD license that can be
 // found in the TESTS_LICENSE file.
 
+import dvp
 import expect show *
 import serial
 
@@ -70,29 +71,28 @@ test-init-and-configure -> none:
   expect bank-writes.size >= 2
 
   // Sensor defaults polarity & warmup.
-  expect-not ov.pclk-invert
-  expect-not ov.vsync-invert
-  expect-not ov.href-invert
+  expect-not ov.invert-pclk
+  expect-not ov.invert-vsync
+  expect-not ov.invert-href
   expect-equals 2 ov.warmup-frames
 
   // QVGA RGB565 (CIF base mode).
   ov.configure --frame-size=FRAMESIZE-QVGA --format=PIXEL-FORMAT-RGB565 --jpeg-quality=12
-  expect-equals 1 (ov.byte-stride PIXEL-FORMAT-RGB565)
-  expect-not (ov.byte-swap PIXEL-FORMAT-RGB565)
+  expect-equals dvp.Port.PACKING-NONE (ov.packing PIXEL-FORMAT-RGB565)
   expect-equals (320 / 4) dev.banks[OV2640-BANK-DSP][OV2640-DSP-ZMOW]
   expect-equals (240 / 4) dev.banks[OV2640-BANK-DSP][OV2640-DSP-ZMOH]
   expect-equals 0x08 dev.banks[OV2640-BANK-DSP][OV2640-DSP-IMAGE-MODE]
 
-  // VGA Grayscale (SVGA base mode, uses YUV422 output with byte-stride == 2).
+  // VGA Grayscale (SVGA base mode, uses YUV422 output and keeps every second byte).
   ov.configure --frame-size=FRAMESIZE-VGA --format=PIXEL-FORMAT-GRAYSCALE --jpeg-quality=12
-  expect-equals 2 (ov.byte-stride PIXEL-FORMAT-GRAYSCALE)
+  expect-equals dvp.Port.PACKING-EVEN-BYTES (ov.packing PIXEL-FORMAT-GRAYSCALE)
   expect-equals (640 / 4) dev.banks[OV2640-BANK-DSP][OV2640-DSP-ZMOW]
   expect-equals (480 / 4) dev.banks[OV2640-BANK-DSP][OV2640-DSP-ZMOH]
   expect-equals 0x00 dev.banks[OV2640-BANK-DSP][OV2640-DSP-IMAGE-MODE]
 
   // UXGA JPEG (UXGA base mode + QS quality).
   ov.configure --frame-size=FRAMESIZE-UXGA --format=PIXEL-FORMAT-JPEG --jpeg-quality=15
-  expect-equals 1 (ov.byte-stride PIXEL-FORMAT-JPEG)
+  expect-equals dvp.Port.PACKING-NONE (ov.packing PIXEL-FORMAT-JPEG)
   expect-equals 0x12 dev.banks[OV2640-BANK-DSP][OV2640-DSP-IMAGE-MODE]
   expect-equals 15 dev.banks[OV2640-BANK-DSP][OV2640-DSP-QS]
   expect-equals 0x00 dev.banks[OV2640-BANK-SENSOR][OV2640-CLKRC]

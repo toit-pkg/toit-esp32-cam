@@ -32,7 +32,7 @@ Rather than wrapping Espressif's monolithic `espressif/esp32-camera` C component
 |  - SccbRegisters (STOP-separated I2C reads via i2c.Bus)           |
 +-----------------------------+-------------------------------------+
 | Toit Standard Library       | Thin DVP Stdlib Wrapper             |
-|  - gpio.pwm.Pwm (XCLK)      |  - lib/esp32/dvp.toit               |
+|  - gpio.pwm.Pwm (XCLK)      |  - lib/dvp.toit                     |
 |  - i2c.Bus (SCCB control)   |  - Raw int pins, ResourceState_,    |
 |  - gpio (PWDN/RESET/Flash)  |    zero-copy Frame leasing          |
 +-----------------------------+-------------------------------------+
@@ -58,7 +58,7 @@ Rather than wrapping Espressif's monolithic `espressif/esp32-camera` C component
 - Sensor-agnostic 8-bit parallel DVP capture resource gated by `CONFIG_TOIT_ENABLE_DVP` in `toolchains/idf/components/toit/Kconfig`.
 - Knows nothing about OV2640, SCCB, or XCLK — only:
   - Data pins (`--data` list of 8 raw `int` GPIO numbers, easily scaling to 10/16-bit widths later) plus `pclk`, `vsync`, and `href` raw `int` GPIO numbers
-  - Signal polarity flags (`pclk` invert, `vsync` invert, `href` invert) and byte-swap
+  - Signal polarity flags (`pclk` invert, `vsync` invert, `href` invert) and byte packing (none, swapped pairs, even or odd bytes)
   - Capture mode: fixed-size raw frame vs. VSYNC-delimited JPEG frame
   - Ring of `buffer-count` (`1..3`) frame buffers and overflow/queue policy (`--grab-latest`)
 - **Pin Convention (`int`, not `gpio.Pin`):** Consistent with Toit commit `#3087` (which deprecated `gpio.Pin` arguments across `spi`, `i2c`, `pwm`, etc. and introduced `GpioPinReserver` / `GpioPins` in `src/resources/gpio_esp32.h`) and recent peripherals like `i2c.Target` and `spi.BufferTarget`, `dvp.Port` takes raw `int` GPIO numbers directly and reserves/releases all DVP pins transactionally in C++. Meanwhile, `PinConfig` in `toit-cam` holds static raw `int` board presets.
@@ -119,10 +119,10 @@ Copying 40–150 KB per frame at 15–30 fps wastes PSRAM bandwidth and stresses
 
 ## Proposed Toit API
 
-### Low-Level Stdlib DVP Port (`import esp32.dvp`)
+### Low-Level Stdlib DVP Port (`import dvp`)
 
 ```toit
-import esp32.dvp
+import dvp
 
 port := dvp.Port
     --data=[5, 18, 19, 21, 36, 39, 34, 35]
@@ -190,7 +190,7 @@ main:
    - Implement `GpioPinReserver` / `GpioPins`, `EventQueueResource`, frame ring, VSYNC alignment, JPEG SOI/EOI validation, and non-disposing external `ByteArray` leasing + neutering.
    - Implement classic ESP32 (`I2S0` + `i2s_platform_acquire_occupation` + lazy `24–32 KB` Core-0 internal DMA bounce ring) and ESP32-S3 (`LCD_CAM` + `gdma_new_ahb_channel` + cache-line-aligned PSRAM buffers + `esp_cache_msync` on acquire & release) backends.
 3. **Toit Stdlib Wrapper & Envelopes:**
-   - Add `lib/esp32/dvp.toit` with raw `int` GPIO pins (`--data` list + `--pclk`, `--vsync`, `--href`), `ResourceState_`, `monitor.Mutex`, `in-lease_` nesting guard, and `critical-do --no-respect-deadline:` teardown.
+   - Add `lib/dvp.toit` with raw `int` GPIO pins (`--data` list + `--pclk`, `--vsync`, `--href`), `ResourceState_`, `monitor.Mutex`, `in-lease_` nesting guard, and `critical-do --no-respect-deadline:` teardown.
    - Verify host SDK, ESP32 (with `CONFIG_SPIRAM=y` + `CONFIG_SPIRAM_CACHE_WORKAROUND=y`), and ESP32-S3 envelope builds and partition budgets.
 
 ### Phase 2: Pure-Toit Driver Package (`toit-cam`)
@@ -209,20 +209,20 @@ main:
 2. **Hardware Qualification & Examples:**
    - `examples/colorbar-self-test.toit` — Deterministic validation capturing OV2640's internal colorbar in `RGB565` and `JPEG` (`0xFF 0xD8`..`0xFF 0xD9`).
    - `examples/snapshot.toit` — Single-shot capture with optional flash LED control.
-   - `examples/mjpeg-server.toit` — Zero-copy HTTP `multipart/x-mixed-replace` MJPEG stream server reporting FPS and `dropped-frames`.
+   - `examples/mjpeg-server.toit` — Zero-copy HTTP `multipart/x-mixed-replace` MJPEG stream server reporting FPS and `dropped-frame-count`.
 - **Hardening & verification notes:** `SccbRegisters` serializes multi-op transactions via a `monitor.Mutex`, allocates per-call address buffers, and invalidates `current-bank` prior to bank writes; `Camera` serializes `start`/`stop`/`capture`/`take-picture`/`reconfigure` with rollback and a VM finalizer; `examples/mjpeg-server.toit` enforces HTTP request timeouts, `404`/`503` responses, `no-delay`/`keep-alive`, and per-frame write timeouts.
 
 ### Implementation Status (Verified)
 - **ESP-IDF v6.1.1 upgrade PR:** https://github.com/toitlang/toit/pull/3436
-- **Stdlib `esp32.dvp` + 20 MHz `pwm` PR:** https://github.com/toitlang/toit/pull/3437 (verified via host/health tests, 8 ESP32 envelopes, QEMU, and classic ESP32 HIL GPIO-matrix loopback).
-- **Classic ESP32 Core 1 & `SM_0A0B_0B0C` refinement:** In the final `esp32.dvp` implementation, classic ESP32 `I2S0` uses `SM_0A0B_0B0C` (`rx_fifo_mod = 0`) with `0xff` sentinel word counting and `sample2` tail extraction so exact-length raw and unpadded frames capture cleanly, and pins `dvp_worker` + its `I2S0` DMA ISR to Core 1 on multicore ESP32 (`APP_CPU`) to isolate it from Core 0 interrupts.
+- **Stdlib `dvp` + 20 MHz `pwm` PR:** https://github.com/toitlang/toit/pull/3437 (verified via host/health tests, 8 ESP32 envelopes, QEMU, and classic ESP32 HIL GPIO-matrix loopback).
+- **Classic ESP32 Core 1 & `SM_0A0B_0B0C` refinement:** In the final `dvp` implementation, classic ESP32 `I2S0` uses `SM_0A0B_0B0C` (`rx_fifo_mod = 0`) with `0xff` sentinel word counting and `sample2` tail extraction so exact-length raw and unpadded frames capture cleanly, and pins `dvp_worker` + its `I2S0` DMA ISR to Core 1 on multicore ESP32 (`APP_CPU`) to isolate it from Core 0 interrupts.
 - **Pure-Toit `esp32-cam` package:** Implemented in `package.yaml`, `src/`, `tests/`, and `examples/` and verified with host unit tests and `--snapshot -O2` builds.
 
 ---
 
 ## Settled Design Decisions
 
-1. **Stdlib module name (`esp32.dvp`):** Use `import esp32.dvp` (`lib/esp32/dvp.toit`, `src/resources/dvp_esp32.cc`, `MODULE_DVP`). This accurately reflects a sensor-agnostic parallel DVP bus port (analogous to `esp32.espnow`) and avoids colliding with future MIPI-CSI support on ESP32-P4 or confusing users looking for the high-level camera package.
-2. **`Kconfig` defaults (`CONFIG_TOIT_ENABLE_DVP`):** Default `y` on `esp32` and `esp32s3` (so both hardware-tested classic `I2S0` and `cam_hal`/GDMA paths are exercised in CI), and `n` on `esp32p4` until physical P4 silicon verification is complete.
+1. **Stdlib module name (`dvp`):** Use `import dvp` (`lib/dvp.toit`, `src/resources/dvp_esp32.cc`, `MODULE_DVP`). A DVP port isn't specific to the ESP32, and the name avoids colliding with future MIPI-CSI support on ESP32-P4 or confusing users looking for the high-level camera package.
+2. **`Kconfig` defaults (`CONFIG_TOIT_ENABLE_DVP`):** Default `y` on `esp32` and `esp32s3` if PSRAM (`CONFIG_SPIRAM`) is enabled, and `n` otherwise. On `esp32p4` it stays `n` until physical P4 silicon verification is complete.
 3. **Package organization:** Bundle `Ov2640` (and future sensors) inside a single `esp32-cam` package with modular sub-exports (`esp32-cam.ov2640`, `esp32-cam.sccb`, `esp32-cam.sensor`). Because Toit's compiler tree-shakes unused classes and global `#[...]` tables at snapshot compile time, keeping sensors together costs zero flash bytes per unused sensor while providing single-package ergonomics (`jag pkg install esp32-cam`).
 4. **v1 hardware scope:** Target **classic ESP32 (`I2S0`) + ESP32-S3 (`cam_hal`/`cam_ll` + GDMA) + `OV2640`** first, with ESP32-P4 AXI GDMA support ready in `dvp_esp32.cc` and `SccbRegisters` ready for 16-bit register addresses (`OV3660`/`OV5640`).

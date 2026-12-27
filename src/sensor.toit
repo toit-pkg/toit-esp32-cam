@@ -87,16 +87,19 @@ interface Sensor:
   /** Configures output resolution, pixel format, and JPEG quality. */
   configure --frame-size/FrameSize --format/int --jpeg-quality/int -> none
 
-  /** Whether `PCLK` should be inverted by `esp32.dvp`. */
-  pclk-invert -> bool
-  /** Whether `VSYNC` should be inverted by `esp32.dvp`. */
-  vsync-invert -> bool
-  /** Whether `HREF` should be inverted by `esp32.dvp`. */
-  href-invert -> bool
-  /** Whether byte pairs should be swapped by `esp32.dvp` for $format. */
-  byte-swap format/int -> bool
-  /** Bus byte stride expected by `esp32.dvp` for $format (`1` or `2`). */
-  byte-stride format/int -> int
+  /** Whether `PCLK` should be inverted by the DVP port. */
+  invert-pclk -> bool
+  /** Whether `VSYNC` should be inverted by the DVP port. */
+  invert-vsync -> bool
+  /** Whether `HREF` should be inverted by the DVP port. */
+  invert-href -> bool
+  /**
+  Which bytes the DVP port should store for $format, and in which order.
+
+  Returns one of the `PACKING-*` constants of `dvp.Port`. Must return
+    `dvp.Port.PACKING-NONE` for JPEG.
+  */
+  packing format/int -> int
   /** Number of initial frames to discard after starting capture or reconfiguring. */
   warmup-frames -> int
 
