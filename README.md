@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# toit-cam (`esp32-cam`)
+# toit-esp32-cam (`esp32-cam`)
 
 Idiomatic, pure-Toit parallel DVP camera driver for ESP32 and ESP32-S3 built on
 Toit's stdlib `dvp`, `gpio.pwm`, `i2c`, and `serial.Registers`.
@@ -10,7 +10,7 @@ Toit's stdlib `dvp`, `gpio.pwm`, `i2c`, and `serial.Registers`.
 Install via Jaguar:
 
 ```bash
-jag pkg install github.com/close2/toit-cam
+jag pkg install github.com/toit-pkg/toit-esp32-cam
 ```
 
 ## Firmware Requirements
