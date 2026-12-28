@@ -73,6 +73,12 @@ class Frame:
   width/int ::= ?
   height/int ::= ?
   format/int ::= ?
+  /**
+  The time at which the frame was complete, as a time of the clock
+    $Time.monotonic-us.
+
+  The age of the frame is thus `Time.monotonic-us - frame.timestamp-us`.
+  */
   timestamp-us/int ::= ?
 
   constructor .bytes .width .height .format .timestamp-us:
