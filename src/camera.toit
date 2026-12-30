@@ -2,7 +2,7 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
-import esp32.dvp
+import dvp
 import gpio
 import gpio.pwm
 import i2c
@@ -15,19 +15,27 @@ import .sensor
 
 /**
 Low-level frame capture port abstraction implemented by the default
-  `esp32.dvp.Port` adapter and mockable in host tests.
+  `dvp.Port` adapter and mockable in host tests.
 */
 interface CapturePort:
   start -> none
   stop -> none
+  /**
+  Changes the format of the frames. The port must be stopped.
+
+  If this method fails, then the port can't be started until another call
+    succeeds.
+  */
+  configure --buffer-size/int --buffer-count/int --format/int --grab-latest/bool -> none
   read-frame [block] -> any
-  dropped-frames -> int
+  dropped-frame-count -> int
   close -> none
 
 class DvpCapturePort_ implements CapturePort:
   port_/dvp.Port ::= ?
+  sensor_/Sensor ::= ?
 
-  constructor .port_:
+  constructor .port_ .sensor_:
 
   start -> none:
     port_.start
@@ -35,11 +43,19 @@ class DvpCapturePort_ implements CapturePort:
   stop -> none:
     port_.stop
 
+  configure --buffer-size/int --buffer-count/int --format/int --grab-latest/bool -> none:
+    port_.configure
+        --buffer-size=buffer-size
+        --buffer-count=buffer-count
+        --jpeg=(format == PIXEL-FORMAT-JPEG)
+        --packing=(sensor_.packing format)
+        --grab-latest=grab-latest
+
   read-frame [block] -> any:
     return port_.read-frame block
 
-  dropped-frames -> int:
-    return port_.dropped-frames
+  dropped-frame-count -> int:
+    return port_.dropped-frame-count
 
   close -> none:
     port_.close
@@ -57,6 +73,12 @@ class Frame:
   width/int ::= ?
   height/int ::= ?
   format/int ::= ?
+  /**
+  The time at which the frame was complete, as a time of the clock
+    $Time.monotonic-us.
+
+  The age of the frame is thus `Time.monotonic-us - frame.timestamp-us`.
+  */
   timestamp-us/int ::= ?
 
   constructor .bytes .width .height .format .timestamp-us:
@@ -78,6 +100,7 @@ class Camera:
   jpeg-quality_/int := ?
   buffer-count_/int := ?
   custom-buffer-size_/int? := null
+  // Whether to replace unread frames if there is more than one buffer.
   grab-latest_/bool := ?
   port-factory_/Lambda? ::= ?
 
@@ -96,6 +119,7 @@ class Camera:
   dvp_/CapturePort? := null
 
   running_/bool := false
+  reconfiguring_/bool := false
   explicit-start_/bool := false
   needs-warmup_/bool := true
   closed_/bool := false
@@ -112,6 +136,9 @@ class Camera:
     fail promptly; pass `--disable-ack-check=true` only for SCCB clones that
     omit I2C ACKs.
 
+  If $grab-latest is true, then new frames replace unread ones. This needs a
+    $buffer-count of at least 2, and is the default in that case.
+
   Pass $port-factory (returning a $CapturePort for `(buffer-size, buffer-count,
     format, grab-latest)`) to inject a custom or mock capture port in tests.
   */
@@ -123,7 +150,7 @@ class Camera:
       --buffer-count/int=2
       --buffer-size/int?=null
       --xclk-frequency/int=20_000_000
-      --grab-latest/bool=true
+      --grab-latest/bool?=null
       --disable-ack-check/bool=false
       --allow-psram-pins/bool=false
       --i2c-bus/i2c.Bus?=null
@@ -133,7 +160,7 @@ class Camera:
     port-factory_ = port-factory
     pins.validate-for-architecture system.architecture --allow-psram-pins=allow-psram-pins
     if not (1 <= xclk-frequency <= 40_000_000): throw "INVALID_ARGUMENT"
-    validate-params_ frame-size format jpeg-quality buffer-count buffer-size
+    validate-params_ frame-size format jpeg-quality buffer-count buffer-size grab-latest
     if sensor == null:
       Ov2640.validate-config --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
 
@@ -142,7 +169,7 @@ class Camera:
     jpeg-quality_ = jpeg-quality
     buffer-count_ = buffer-count
     custom-buffer-size_ = buffer-size
-    grab-latest_ = grab-latest
+    grab-latest_ = grab-latest == null or grab-latest
 
     initialized := false
     try:
@@ -182,7 +209,7 @@ class Camera:
       sensor_.init
       sensor_.configure --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
 
-      dvp_ = create-dvp-port_ frame-size format jpeg-quality buffer-count buffer-size grab-latest
+      dvp_ = create-dvp-port_
       add-finalizer this:: close
       initialized = true
     finally:
@@ -194,12 +221,15 @@ class Camera:
       format/int
       jpeg-quality/int
       buffer-count/int
-      buffer-size/int? -> none:
+      buffer-size/int?
+      grab-latest/bool? -> none:
     if not (PIXEL-FORMAT-JPEG <= format <= PIXEL-FORMAT-GRAYSCALE):
       throw "INVALID_ARGUMENT"
     if not (0 <= jpeg-quality <= 63):
       throw "INVALID_ARGUMENT"
     if not (1 <= buffer-count <= 3):
+      throw "INVALID_ARGUMENT"
+    if grab-latest and buffer-count == 1:
       throw "INVALID_ARGUMENT"
     if buffer-size != null:
       if buffer-size < 16: throw "INVALID_ARGUMENT"
@@ -212,30 +242,45 @@ class Camera:
   static same-frame-size_ a/FrameSize b/FrameSize -> bool:
     return a.width == b.width and a.height == b.height and a.aspect-ratio == b.aspect-ratio
 
-  create-dvp-port_
-      frame-size/FrameSize
-      format/int
-      jpeg-quality/int
-      buffer-count/int
-      buffer-size/int?
-      grab-latest/bool -> CapturePort:
-    effective-size := buffer-size or (frame-size.default-buffer-size format --jpeg-quality=jpeg-quality)
+  effective-buffer-size_ -> int:
+    return custom-buffer-size_ or
+        (frame-size_.default-buffer-size format_ --jpeg-quality=jpeg-quality_)
+
+  effective-grab-latest_ -> bool:
+    return grab-latest_ and buffer-count_ > 1
+
+  create-dvp-port_ -> CapturePort:
     if port-factory_ != null:
-      return (port-factory_.call effective-size buffer-count format grab-latest) as CapturePort
-    return DvpCapturePort_ (dvp.Port
-        --data=pins_.data
-        --pclk=pins_.pclk
-        --vsync=pins_.vsync
-        --href=pins_.href
-        --buffer-size=effective-size
-        --buffer-count=buffer-count
-        --jpeg=(format == PIXEL-FORMAT-JPEG)
-        --grab-latest=grab-latest
-        --pclk-invert=sensor_.pclk-invert
-        --vsync-invert=sensor_.vsync-invert
-        --href-invert=sensor_.href-invert
-        --byte-swap=(sensor_.byte-swap format)
-        --byte-stride=(sensor_.byte-stride format))
+      return (port-factory_.call effective-buffer-size_ buffer-count_ format_ effective-grab-latest_) as CapturePort
+    return DvpCapturePort_
+        dvp.Port
+            --data=pins_.data
+            --pclk=pins_.pclk
+            --vsync=pins_.vsync
+            --href=pins_.href
+            --buffer-size=effective-buffer-size_
+            --buffer-count=buffer-count_
+            --jpeg=(format_ == PIXEL-FORMAT-JPEG)
+            --packing=(sensor_.packing format_)
+            --grab-latest=effective-grab-latest_
+            --invert-pclk=sensor_.invert-pclk
+            --invert-vsync=sensor_.invert-vsync
+            --invert-href=sensor_.invert-href
+        sensor_
+
+  // Configures the sensor and the port with the current settings.
+  // The port must be stopped.
+  apply-settings_ -> none:
+    if closed_: throw "CLOSED"
+    sensor_.configure --frame-size=frame-size_ --format=format_ --jpeg-quality=jpeg-quality_
+    // The camera may have been closed in the meantime.
+    port := dvp_
+    if closed_ or not port: throw "CLOSED"
+    port.configure
+        --buffer-size=effective-buffer-size_
+        --buffer-count=buffer-count_
+        --format=format_
+        --grab-latest=effective-grab-latest_
 
   /** Underlying $Sensor driver instance. */
   sensor -> Sensor:
@@ -255,10 +300,10 @@ class Camera:
     return jpeg-quality_
 
   /** Cumulative dropped frames reported by the underlying DVP engine. */
-  dropped-frames -> int:
+  dropped-frame-count -> int:
     if closed_: throw "CLOSED"
     if not dvp_: return 0
-    return dvp_.dropped-frames
+    return dvp_.dropped-frame-count
 
   /**
   Updates the JPEG quantization factor (`0..63`, lower is higher quality).
@@ -293,7 +338,7 @@ class Camera:
     if closed_: throw "CLOSED"
     if running_: return
     port := dvp_
-    if not port: throw "INVALID_STATE"
+    if not port or reconfiguring_: throw "INVALID_STATE"
     port.start
     running_ = true
     needs-warmup_ = true
@@ -394,10 +439,17 @@ class Camera:
     unreachable
 
   /**
-  Reconfigures resolution, format, or buffer layout cleanly while pausing DVP.
+  Changes the resolution, the format, or the buffers.
 
-  Validates parameters before closing the active $dvp.Port and performs a
-    best-effort rollback to the previous configuration if reconfiguration fails.
+  Interrupts the capture if the camera is started. The pins stay reserved.
+
+  If $grab-latest is null, then the previous setting is kept. With a single
+    buffer, unread frames are never replaced.
+
+  If the new settings can't be applied, for example because there isn't enough
+    memory, then this method throws after going back to the previous settings. If
+    that isn't possible either, then the camera is stopped, and must be
+    reconfigured before it can be used again.
   */
   reconfigure
       --frame-size/FrameSize=frame-size_
@@ -405,10 +457,10 @@ class Camera:
       --jpeg-quality/int=jpeg-quality_
       --buffer-size/int?=null
       --buffer-count/int=buffer-count_
-      --grab-latest/bool=grab-latest_ -> none:
+      --grab-latest/bool?=null -> none:
     if identical capture-task_ Task.current: throw "INVALID_STATE"
     if closed_: throw "CLOSED"
-    validate-params_ frame-size format jpeg-quality buffer-count buffer-size
+    validate-params_ frame-size format jpeg-quality buffer-count buffer-size grab-latest
     if sensor_ == null or sensor_ is Ov2640:
       Ov2640.validate-config --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
 
@@ -428,65 +480,49 @@ class Camera:
         next-custom-buffer-size = prev-custom-buffer-size
 
       was-running := false
-      state-mutex_.do:
-        if closed_: throw "CLOSED"
-        was-running = running_
-        running_ = false
-        if dvp_:
-          dvp_.close
-          dvp_ = null
-
-      new-port/CapturePort? := null
+      stopped := false
       succeeded := false
       try:
-        sensor_.configure --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
         state-mutex_.do:
           if closed_: throw "CLOSED"
-          new-port = create-dvp-port_ frame-size format jpeg-quality buffer-count next-custom-buffer-size grab-latest
-          if closed_:
-            catch: new-port.close
-            new-port = null
-            throw "CLOSED"
-          dvp_ = new-port
-          needs-warmup_ = true
-          if was-running:
-            start-locked_
-          frame-size_ = frame-size
-          format_ = format
-          jpeg-quality_ = jpeg-quality
-          buffer-count_ = buffer-count
-          custom-buffer-size_ = next-custom-buffer-size
-          grab-latest_ = grab-latest
-          succeeded = true
+          was-running = running_
+          // Nobody can start the camera until the settings have been applied.
+          reconfiguring_ = true
+          stop-locked_
+          stopped = true
+        frame-size_ = frame-size
+        format_ = format
+        jpeg-quality_ = jpeg-quality
+        buffer-count_ = buffer-count
+        custom-buffer-size_ = next-custom-buffer-size
+        if grab-latest != null: grab-latest_ = grab-latest
+        apply-settings_
+        restart-after-reconfigure_ --start=was-running
+        succeeded = true
       finally:
-        critical-do --no-respect-deadline:
-          if closed_:
-            if new-port and not (identical new-port dvp_):
-              catch: new-port.close
-          else if not succeeded:
-            state-mutex_.do:
-              if not closed_:
-                if new-port and not (identical new-port dvp_):
-                  catch: new-port.close
-                if dvp_:
-                  catch: dvp_.close
-                  dvp_ = null
-                running_ = false
-                frame-size_ = prev-frame-size
-                format_ = prev-format
-                jpeg-quality_ = prev-jpeg-quality
-                buffer-count_ = prev-buffer-count
-                custom-buffer-size_ = prev-custom-buffer-size
-                grab-latest_ = prev-grab-latest
-                catch:
-                  sensor_.configure --frame-size=prev-frame-size --format=prev-format --jpeg-quality=prev-jpeg-quality
-                  rollback-port := create-dvp-port_ prev-frame-size prev-format prev-jpeg-quality prev-buffer-count prev-custom-buffer-size prev-grab-latest
-                  if closed_:
-                    catch: rollback-port.close
-                  else:
-                    dvp_ = rollback-port
-                    if was-running:
-                      start-locked_
+        if not succeeded:
+          critical-do --no-respect-deadline:
+            frame-size_ = prev-frame-size
+            format_ = prev-format
+            jpeg-quality_ = prev-jpeg-quality
+            buffer-count_ = prev-buffer-count
+            custom-buffer-size_ = prev-custom-buffer-size
+            grab-latest_ = prev-grab-latest
+            if stopped and not closed_:
+              catch:
+                apply-settings_
+                restart-after-reconfigure_ --start=was-running
+            reconfiguring_ = false
+
+  restart-after-reconfigure_ --start/bool -> none:
+    state-mutex_.do:
+      port := dvp_
+      if closed_ or not port: throw "CLOSED"
+      needs-warmup_ = true
+      if start:
+        port.start
+        running_ = true
+      reconfiguring_ = false
 
   /** Sets the optional onboard flash LED GPIO level (`0` or `1`). */
   set-flash-led enable/bool -> none:

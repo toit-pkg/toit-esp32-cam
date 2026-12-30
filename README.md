@@ -1,29 +1,30 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# toit-cam (`esp32-cam`)
+# toit-esp32-cam (`esp32-cam`)
 
 Idiomatic, pure-Toit parallel DVP camera driver for ESP32 and ESP32-S3 built on
-Toit's stdlib `esp32.dvp`, `gpio.pwm`, `i2c`, and `serial.Registers`.
+Toit's stdlib `dvp`, `gpio.pwm`, `i2c`, and `serial.Registers`.
 
 ## Installation
 
 Install via Jaguar:
 
 ```bash
-jag pkg install github.com/close2/toit-cam
+jag pkg install github.com/toit-pkg/toit-esp32-cam
 ```
 
 ## Firmware Requirements
 
 - Requires Toit firmware built from ESP-IDF 6.1.1 with `CONFIG_TOIT_ENABLE_DVP=y`
-  (`esp32s3` or an `esp32-spiram` envelope with PSRAM enabled for classic
-  ESP32 camera boards such as AI-Thinker ESP32-CAM).
+  and the top-level `dvp` library. This is the default for firmwares with
+  PSRAM: `esp32s3`, or `esp32-spiram` for classic ESP32 camera boards such as
+  the AI-Thinker ESP32-CAM. The standard `esp32` firmware doesn't have it.
 
 ## Architecture
 
-- **Data plane (`esp32.dvp` in Toit VM):** Handles `I2S0` (classic ESP32) or
+- **Data plane (`dvp` in Toit VM):** Handles `I2S0` (classic ESP32) or
   `cam_hal`/`cam_ll` + GDMA (ESP32-S3 / ESP32-P4), `VSYNC` framing, optional
-  byte swap / byte stride, JPEG `SOI`/`EOI` validation, and zero-copy external
+  packing of the bytes, JPEG `SOI`/`EOI` validation, and zero-copy external
   `ByteArray` leasing.
 - **Control & clock plane (`esp32-cam`, pure Toit):**
   - `src/pins.toit` — `PinConfig` validation + board presets (`AI-THINKER`,
@@ -76,7 +77,6 @@ main:
       --frame-size=FRAMESIZE-SVGA
       --format=PIXEL-FORMAT-JPEG
       --buffer-count=2
-      --grab-latest=true
   camera.start
   try:
     10.repeat:
@@ -87,6 +87,15 @@ main:
   finally:
     camera.close
 ```
+
+### Changing Resolution and Format
+
+```toit
+camera.reconfigure --frame-size=FRAMESIZE-QVGA --format=PIXEL-FORMAT-GRAYSCALE
+```
+
+The pins stay reserved, and buffers are used again if their size doesn't change.
+If the new settings can't be applied, the camera goes back to the old ones.
 
 ## Board Presets
 

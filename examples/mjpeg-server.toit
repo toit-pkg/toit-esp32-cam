@@ -47,14 +47,8 @@ main:
       server := network.tcp-listen PORT
       try:
         print "MJPEG stream listening on http://$network.address:$PORT/"
-        // WORKAROUND(toitlang/toit#3451): `accept` may return null on a spurious
-        // wake-up (empty backlog), so null does not mean the listener was closed:
-        // keep waiting. Once #3451 is in your SDK, revert to
-        // `while socket := server.accept:` (see close2/toit-pending-changes).
         while true:
-          socket := server.accept
-          if not socket: continue
-          client := socket
+          client := server.accept
           if active-clients >= MAX-CONCURRENT-CLIENTS:
             catch:
               with-timeout --ms=1_000:
@@ -171,7 +165,7 @@ serve-client socket/any camera/Camera -> none:
       elapsed := Time.monotonic-us - window-start
       if elapsed >= 5_000_000:
         fps := (frames * 1_000_000) / elapsed
-        print "MJPEG: ~$fps fps (dropped=$camera.dropped-frames)"
+        print "MJPEG: ~$fps fps (dropped=$camera.dropped-frame-count)"
         frames = 0
         window-start = Time.monotonic-us
   finally:
